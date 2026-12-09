@@ -1,6 +1,6 @@
 <?php
 /**
- * Abilities: the trash for AI agents and other Abilities API clients.
+ * Abilities: read-only views of the trash for AI agents and other Abilities API clients.
  *
  * @package AryanX\Axle\CategoryTagTrash
  */
@@ -14,8 +14,9 @@ defined( 'ABSPATH' ) || exit;
 /**
  * Registers Axle Category & Tag Trash's abilities on WordPress 6.9 and later.
  *
- * An agent that deleted the wrong category can find it and put it back, with
- * its posts, child terms and menu links, the same way a person would.
+ * They only read: what is in the trash, and what a merge would do. Restoring,
+ * deleting, merging and redirects happen in wp-admin or with WP-CLI, never
+ * through an ability.
  */
 final class Abilities implements Service {
 
@@ -29,21 +30,21 @@ final class Abilities implements Service {
 	private Trash $trash;
 
 	/**
-	 * Restore logic.
+	 * Merge logic.
 	 *
-	 * @var Restorer
+	 * @var Merger
 	 */
-	private Restorer $restorer;
+	private Merger $merger;
 
 	/**
 	 * Sets up the abilities.
 	 *
-	 * @param Trash    $trash    Trashed terms.
-	 * @param Restorer $restorer Restore logic.
+	 * @param Trash  $trash  Trashed terms.
+	 * @param Merger $merger Merge logic.
 	 */
-	public function __construct( Trash $trash, Restorer $restorer ) {
-		$this->trash    = $trash;
-		$this->restorer = $restorer;
+	public function __construct( Trash $trash, Merger $merger ) {
+		$this->trash  = $trash;
+		$this->merger = $merger;
 	}
 
 	/**
@@ -79,19 +80,6 @@ final class Abilities implements Service {
 	 * Registers the abilities.
 	 */
 	public function register_abilities(): void {
-		$item_input = array(
-			'type'                 => 'object',
-			'properties'           => array(
-				'id' => array(
-					'type'        => 'integer',
-					'minimum'     => 1,
-					'description' => __( 'Trash item ID from axle-category-tag-trash/list. Not the term ID.', 'axle-category-tag-trash' ),
-				),
-			),
-			'required'             => array( 'id' ),
-			'additionalProperties' => false,
-		);
-
 		$this->ability(
 			'list',
 			__( 'List trashed terms', 'axle-category-tag-trash' ),
@@ -131,72 +119,84 @@ final class Abilities implements Service {
 						'items' => array(
 							'type'       => 'object',
 							'properties' => array(
-								'id'         => array( 'type' => 'integer' ),
-								'term_id'    => array( 'type' => 'integer' ),
-								'name'       => array( 'type' => 'string' ),
-								'slug'       => array( 'type' => 'string' ),
-								'taxonomy'   => array( 'type' => 'string' ),
-								'objects'    => array( 'type' => 'integer' ),
-								'children'   => array( 'type' => 'integer' ),
-								'menu_links' => array( 'type' => 'integer' ),
-								'deleted_at' => array( 'type' => 'string' ),
+								'id'          => array( 'type' => 'integer' ),
+								'term_id'     => array( 'type' => 'integer' ),
+								'name'        => array( 'type' => 'string' ),
+								'slug'        => array( 'type' => 'string' ),
+								'taxonomy'    => array( 'type' => 'string' ),
+								'objects'     => array( 'type' => 'integer' ),
+								'children'    => array( 'type' => 'integer' ),
+								'menu_links'  => array( 'type' => 'integer' ),
+								'deleted_at'  => array( 'type' => 'string' ),
+								'merged_into' => array(
+									'type'        => 'integer',
+									'description' => __( 'Term ID this term was merged into, or 0 when it was deleted.', 'axle-category-tag-trash' ),
+								),
 							),
 						),
 					),
 				),
 			),
 			array( $this, 'list_items' ),
-			static function (): bool {
-				return current_user_can( TrashPage::capability() );
-			},
+			array( $this, 'can_list' ),
 			array(
 				'readonly'   => true,
 				'idempotent' => true,
 			)
 		);
 
-		$this->ability(
-			'restore',
-			__( 'Restore a trashed term', 'axle-category-tag-trash' ),
-			__( 'Puts a deleted term back with its original ID, meta, posts, child terms and menu links. Very large terms finish in the background.', 'axle-category-tag-trash' ),
-			$item_input,
-			array(
-				'type'       => 'object',
-				'properties' => array(
-					'term_id'    => array( 'type' => 'integer' ),
-					'notes'      => array(
-						'type'  => 'array',
-						'items' => array( 'type' => 'string' ),
-					),
-					'background' => array( 'type' => 'boolean' ),
+		$preview_input = array(
+			'type'                 => 'object',
+			'properties'           => array(
+				'taxonomy' => array(
+					'type'        => 'string',
+					'description' => __( 'Taxonomy of both terms, such as post_tag or category.', 'axle-category-tag-trash' ),
+				),
+				'source'   => array(
+					'type'        => 'integer',
+					'minimum'     => 1,
+					'description' => __( 'Term ID that would be merged away.', 'axle-category-tag-trash' ),
+				),
+				'target'   => array(
+					'type'        => 'integer',
+					'minimum'     => 1,
+					'description' => __( 'Term ID that would receive all the posts.', 'axle-category-tag-trash' ),
+				),
+				'children' => array(
+					'type'        => 'string',
+					'enum'        => Merger::children_policies(),
+					'description' => __( '"target" moves the source\'s child terms under the target. "parent" moves them up one level.', 'axle-category-tag-trash' ),
 				),
 			),
-			array( $this, 'restore' ),
-			array( $this, 'can_manage_item' ),
-			array(
-				'readonly'    => false,
-				'destructive' => false,
-				'idempotent'  => false,
-			)
+			'required'             => array( 'taxonomy', 'source', 'target' ),
+			'additionalProperties' => false,
 		);
 
 		$this->ability(
-			'delete',
-			__( 'Delete a trashed term for good', 'axle-category-tag-trash' ),
-			__( 'Removes a term from Axle Category & Tag Trash permanently. It cannot be restored afterwards.', 'axle-category-tag-trash' ),
-			$item_input,
+			'preview-merge',
+			__( 'Preview a term merge', 'axle-category-tag-trash' ),
+			__( 'Shows what merging one term into another would do: how many posts move, how many already have the target, and what happens to child terms and menu links. Changes nothing. A person runs the merge in wp-admin or with WP-CLI.', 'axle-category-tag-trash' ),
+			$preview_input,
 			array(
 				'type'       => 'object',
 				'properties' => array(
-					'deleted' => array( 'type' => 'boolean' ),
+					'source_id'       => array( 'type' => 'integer' ),
+					'source_name'     => array( 'type' => 'string' ),
+					'target_id'       => array( 'type' => 'integer' ),
+					'target_name'     => array( 'type' => 'string' ),
+					'objects'         => array( 'type' => 'integer' ),
+					'already'         => array( 'type' => 'integer' ),
+					'moving'          => array( 'type' => 'integer' ),
+					'children'        => array( 'type' => 'integer' ),
+					'children_policy' => array( 'type' => 'string' ),
+					'menu_links'      => array( 'type' => 'integer' ),
 				),
 			),
-			array( $this, 'delete' ),
-			array( $this, 'can_manage_item' ),
+			array( $this, 'preview_merge' ),
+			array( $this, 'can_merge' ),
 			array(
-				'readonly'    => false,
-				'destructive' => true,
-				'idempotent'  => true,
+				'readonly'   => true,
+				'idempotent' => true,
 			)
 		);
 	}
@@ -208,13 +208,15 @@ final class Abilities implements Service {
 	 * @return array{total: int, items: array[]}
 	 */
 	public function list_items( $input = null ): array {
-		$input = (array) $input;
-		$found = $this->trash->find(
+		$input    = (array) $input;
+		$taxonomy = Access::taxonomy_name( $input['taxonomy'] ?? '' );
+		$found    = $this->trash->find(
 			array(
-				'taxonomy' => sanitize_key( (string) ( $input['taxonomy'] ?? '' ) ),
-				'search'   => sanitize_text_field( (string) ( $input['search'] ?? '' ) ),
-				'per_page' => max( 1, min( 100, (int) ( $input['limit'] ?? 20 ) ) ),
-				'page'     => max( 1, (int) ( $input['page'] ?? 1 ) ),
+				// Only taxonomies the user may manage, so counts and pages never include the rest.
+				'taxonomies' => '' !== $taxonomy ? array( $taxonomy ) : $this->trash->accessible_taxonomies( Access::LIST ),
+				'search'     => sanitize_text_field( (string) ( $input['search'] ?? '' ) ),
+				'per_page'   => max( 1, min( 100, (int) ( $input['limit'] ?? 20 ) ) ),
+				'page'       => max( 1, (int) ( $input['page'] ?? 1 ) ),
 			)
 		);
 
@@ -224,16 +226,18 @@ final class Abilities implements Service {
 			if ( ! $snapshot || ! $this->trash->user_can_manage( $snapshot ) ) {
 				continue;
 			}
+			$merge   = $this->trash->merge_info( $item_id );
 			$items[] = array(
-				'id'         => $item_id,
-				'term_id'    => $snapshot->term_id,
-				'name'       => $snapshot->name,
-				'slug'       => $snapshot->slug,
-				'taxonomy'   => $snapshot->taxonomy,
-				'objects'    => $snapshot->total_objects(),
-				'children'   => count( $snapshot->children ),
-				'menu_links' => count( $snapshot->menu_items ),
-				'deleted_at' => gmdate( 'c', (int) strtotime( (string) get_post_field( 'post_date_gmt', $item_id ) . ' UTC' ) ),
+				'id'          => $item_id,
+				'term_id'     => $snapshot->term_id,
+				'name'        => $snapshot->name,
+				'slug'        => $snapshot->slug,
+				'taxonomy'    => $snapshot->taxonomy,
+				'objects'     => $snapshot->total_objects(),
+				'children'    => count( $snapshot->children ),
+				'menu_links'  => count( $snapshot->menu_items ),
+				'deleted_at'  => gmdate( 'c', (int) strtotime( (string) get_post_field( 'post_date_gmt', $item_id ) . ' UTC' ) ),
+				'merged_into' => $merge ? (int) $merge['target_id'] : 0,
 			);
 		}
 
@@ -244,40 +248,50 @@ final class Abilities implements Service {
 	}
 
 	/**
-	 * Ability: restores a trashed term.
+	 * Ability: previews a merge.
 	 *
 	 * @param array|null $input Ability input.
 	 * @return array|\WP_Error
 	 */
-	public function restore( $input = null ) {
-		return $this->restorer->restore( (int) ( ( (array) $input )['id'] ?? 0 ) );
+	public function preview_merge( $input = null ) {
+		$input = (array) $input;
+
+		return $this->merger->preview( (int) ( $input['source'] ?? 0 ), (int) ( $input['target'] ?? 0 ), Access::taxonomy_name( $input['taxonomy'] ?? '' ), (string) ( $input['children'] ?? '' ) );
 	}
 
 	/**
-	 * Ability: deletes a trashed term for good.
+	 * Permission for listing: the screen's capability, and `manage_terms` of the taxonomy when one is asked for.
 	 *
-	 * @param array|null $input Ability input.
-	 * @return array{deleted: bool}
-	 */
-	public function delete( $input = null ): array {
-		return array( 'deleted' => $this->trash->delete( (int) ( ( (array) $input )['id'] ?? 0 ) ) );
-	}
-
-	/**
-	 * Permission: the screen's capability, and the right to manage the term's own taxonomy.
+	 * Without a taxonomy, list_items() holds only the taxonomies the user may manage,
+	 * so an empty trash is an empty list, not a refusal.
 	 *
 	 * @param array|null $input Ability input.
 	 * @return bool
 	 */
-	public function can_manage_item( $input = null ): bool {
-		if ( ! current_user_can( TrashPage::capability() ) ) {
+	public function can_list( $input = null ): bool {
+		$taxonomy = Access::taxonomy_name( ( (array) $input )['taxonomy'] ?? '' );
+
+		return current_user_can( TrashPage::capability() ) && ( '' === $taxonomy || Access::can( $taxonomy, Access::LIST ) );
+	}
+
+	/**
+	 * Permission to merge: the screen's capability, the taxonomy's own capabilities and the two terms' own.
+	 *
+	 * @param array|null $input Ability input.
+	 * @return bool
+	 */
+	public function can_merge( $input = null ): bool {
+		$input    = (array) $input;
+		$taxonomy = Access::taxonomy_name( $input['taxonomy'] ?? '' );
+		$source   = (int) ( $input['source'] ?? 0 );
+		$target   = (int) ( $input['target'] ?? 0 );
+
+		if ( ! current_user_can( TrashPage::capability() ) || ! Access::can( $taxonomy, Access::MERGE ) ) {
 			return false;
 		}
 
-		$snapshot = $this->trash->get( (int) ( ( (array) $input )['id'] ?? 0 ) );
-
-		// A missing item is reported by the ability itself, as "no longer in Axle Category & Tag Trash".
-		return ! $snapshot || $this->trash->user_can_manage( $snapshot );
+		// A missing term is reported by the ability itself. The terms that exist must be ones this user may change.
+		return ( ! $source || current_user_can( 'delete_term', $source ) ) && ( ! $target || current_user_can( 'edit_term', $target ) );
 	}
 
 	/**

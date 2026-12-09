@@ -7,7 +7,11 @@
 
 namespace AryanX\Axle\CategoryTagTrash\Cli;
 
+use AryanX\Axle\CategoryTagTrash\Access;
+use AryanX\Axle\CategoryTagTrash\Merger;
+use AryanX\Axle\CategoryTagTrash\OldAddresses;
 use AryanX\Axle\CategoryTagTrash\Purger;
+use AryanX\Axle\CategoryTagTrash\Redirects;
 use AryanX\Axle\CategoryTagTrash\Restorer;
 use AryanX\Axle\CategoryTagTrash\Trash;
 
@@ -40,16 +44,43 @@ final class Command {
 	private Purger $purger;
 
 	/**
+	 * Merging terms.
+	 *
+	 * @var Merger
+	 */
+	private Merger $merger;
+
+	/**
+	 * Old term addresses that redirect.
+	 *
+	 * @var Redirects
+	 */
+	private Redirects $redirects;
+
+	/**
+	 * Visits to the old addresses of trashed terms.
+	 *
+	 * @var OldAddresses
+	 */
+	private OldAddresses $old_addresses;
+
+	/**
 	 * Sets up the command.
 	 *
-	 * @param Trash    $trash    Trashed terms.
-	 * @param Restorer $restorer Restore logic.
-	 * @param Purger   $purger   Purging and emptying.
+	 * @param Trash        $trash     Trashed terms.
+	 * @param Restorer     $restorer  Restore logic.
+	 * @param Purger       $purger    Purging and emptying.
+	 * @param Merger       $merger    Merging terms.
+	 * @param Redirects    $redirects     Old term addresses that redirect.
+	 * @param OldAddresses $old_addresses Visits to the old addresses of trashed terms.
 	 */
-	public function __construct( Trash $trash, Restorer $restorer, Purger $purger ) {
-		$this->trash    = $trash;
-		$this->restorer = $restorer;
-		$this->purger   = $purger;
+	public function __construct( Trash $trash, Restorer $restorer, Purger $purger, Merger $merger, Redirects $redirects, OldAddresses $old_addresses ) {
+		$this->old_addresses = $old_addresses;
+		$this->redirects     = $redirects;
+		$this->trash         = $trash;
+		$this->restorer      = $restorer;
+		$this->purger        = $purger;
+		$this->merger        = $merger;
 	}
 
 	/**
@@ -77,7 +108,7 @@ final class Command {
 		do {
 			$found   = $this->trash->find(
 				array(
-					'taxonomy' => $assoc_args['taxonomy'] ?? '',
+					'taxonomy' => Access::taxonomy_name( $assoc_args['taxonomy'] ?? '' ),
 					'per_page' => Trash::MAX_PER_PAGE,
 					'page'     => $page++,
 				)
@@ -97,24 +128,120 @@ final class Command {
 			$snapshot = $this->trash->get( $item_id );
 			if ( $snapshot ) {
 				$rows[] = array(
-					'id'       => $item_id,
-					'term_id'  => $snapshot->term_id,
-					'name'     => $snapshot->name,
-					'taxonomy' => $snapshot->taxonomy,
-					'objects'  => $snapshot->total_objects(),
-					'deleted'  => get_post_field( 'post_date_gmt', $item_id ),
+					'id'          => $item_id,
+					'term_id'     => $snapshot->term_id,
+					'name'        => $snapshot->name,
+					'taxonomy'    => $snapshot->taxonomy,
+					'objects'     => $snapshot->total_objects(),
+					'merged_into' => (int) ( $this->trash->merge_info( $item_id )['target_id'] ?? 0 ),
+					'deleted'     => get_post_field( 'post_date_gmt', $item_id ),
 				);
 			}
 		}
 
-		\WP_CLI\Utils\format_items( $format, $rows, array( 'id', 'term_id', 'name', 'taxonomy', 'objects', 'deleted' ) );
+		\WP_CLI\Utils\format_items( $format, $rows, array( 'id', 'term_id', 'name', 'taxonomy', 'objects', 'merged_into', 'deleted' ) );
+	}
+
+	/**
+	 * Merges one term into another, and puts the old term in the trash.
+	 *
+	 * Moves every post of <source> to <target>. Restore the trash item that
+	 * this prints to undo it: the source comes back, and the target comes off
+	 * only the posts that got it through the merge. Run it again for a merge
+	 * that stopped, to finish it.
+	 *
+	 * ## OPTIONS
+	 *
+	 * <source>
+	 * : Term ID or slug to merge away.
+	 *
+	 * <target>
+	 * : Term ID or slug to merge into.
+	 *
+	 * --taxonomy=<taxonomy>
+	 * : Taxonomy of both terms, such as post_tag or category.
+	 *
+	 * [--children=<policy>]
+	 * : What happens to the source's child terms: `target` moves them under the target, `parent` moves them up one level. Default `target`, changed by a filter.
+	 *
+	 * [--dry-run]
+	 * : Show what would happen and change nothing.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp axle-category-tag-trash merge WordPress WordPress --taxonomy=post_tag --dry-run
+	 *     wp axle-category-tag-trash merge 12 7 --taxonomy=category
+	 *
+	 * @param array $args       Positional arguments.
+	 * @param array $assoc_args Named arguments.
+	 */
+	public function merge( array $args, array $assoc_args ): void {
+		$taxonomy = Access::taxonomy_name( $assoc_args['taxonomy'] ?? '' );
+		$source   = $this->term_id( $args[0], $taxonomy );
+		$target   = $this->term_id( $args[1], $taxonomy );
+		$children = (string) ( $assoc_args['children'] ?? '' );
+
+		if ( ! empty( $assoc_args['dry-run'] ) ) {
+			$preview = $this->merger->preview( $source, $target, $taxonomy, $children );
+			if ( is_wp_error( $preview ) ) {
+				\WP_CLI::error( $preview->get_error_message() );
+			}
+
+			\WP_CLI::line( sprintf( 'Would merge "%s" into "%s".', $preview['source_name'], $preview['target_name'] ) );
+			\WP_CLI::line( sprintf( '  %d items on the source, %d already on the target, %d would move.', $preview['objects'], $preview['already'], $preview['moving'] ) );
+			\WP_CLI::line( sprintf( '  %d child terms (%s), %d menu links.', $preview['children'], $preview['children_policy'], $preview['menu_links'] ) );
+			\WP_CLI::line( '  The source goes to the trash. Restore it to undo the merge.' );
+			return;
+		}
+
+		$result = $this->merger->merge(
+			$source,
+			$target,
+			$taxonomy,
+			array(
+				'children'   => $children,
+				'finish_now' => true,
+			) 
+		);
+		if ( is_wp_error( $result ) ) {
+			\WP_CLI::error( $result->get_error_message() );
+		}
+
+		\WP_CLI::success( sprintf( 'Merged "%s" into "%s". %d items moved.', $result['source_name'], $result['target_name'], $result['moved'] ) );
+		foreach ( $result['notes'] as $note ) {
+			\WP_CLI::line( '  ' . $note );
+		}
+		if ( $result['item_id'] ) {
+			\WP_CLI::line( '  Undo: wp axle-category-tag-trash restore ' . $result['item_id'] );
+		}
+	}
+
+	/**
+	 * Finds a term ID from an ID or a slug.
+	 *
+	 * @param string $value    ID or slug.
+	 * @param string $taxonomy Taxonomy name.
+	 * @return int
+	 */
+	private function term_id( string $value, string $taxonomy ): int {
+		if ( ! taxonomy_exists( $taxonomy ) ) {
+			\WP_CLI::error( 'Unknown taxonomy "' . $taxonomy . '". Pass --taxonomy=<taxonomy>.' );
+		}
+
+		$term = ctype_digit( $value ) ? get_term( (int) $value, $taxonomy ) : get_term_by( 'slug', $value, $taxonomy );
+		if ( ! $term instanceof \WP_Term ) {
+			\WP_CLI::error( 'No term "' . $value . '" in ' . $taxonomy . '.' );
+		}
+
+		return (int) $term->term_id;
 	}
 
 	/**
 	 * Restores trashed terms.
 	 *
 	 * Re-attaches every post in this run, even for a term on a million posts, and finishes
-	 * restores that were running in the background.
+	 * restores that were running in the background. A term that was merged away comes back
+	 * as an undo of the merge.
 	 *
 	 * ## OPTIONS
 	 *
@@ -172,5 +299,192 @@ final class Command {
 				\WP_CLI::success( 'Deleted trash item ' . $item_id . '.' );
 			}
 		}
+	}
+
+	/**
+	 * Lists deleted terms whose old address still gets visits (404s), most visited first.
+	 *
+	 * Visits are counted for the addresses of trashed terms only, not for known bots,
+	 * and only while the address does not redirect.
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--min=<visits>]
+	 * : Fewest visits in the last seven days.
+	 * ---
+	 * default: 1
+	 * ---
+	 *
+	 * [--taxonomy=<taxonomy>]
+	 * : Only this taxonomy.
+	 *
+	 * [--format=<format>]
+	 * : table, csv, json, count or ids (the trash item IDs).
+	 * ---
+	 * default: table
+	 * ---
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp axle-category-tag-trash old-addresses --min=10
+	 *
+	 * @subcommand old-addresses
+	 *
+	 * @param array $args       Positional arguments.
+	 * @param array $assoc_args Named arguments.
+	 */
+	public function old_addresses( array $args, array $assoc_args ): void {
+		$rows   = $this->old_addresses->visited( max( 1, (int) ( $assoc_args['min'] ?? 1 ) ), Access::taxonomy_name( $assoc_args['taxonomy'] ?? '' ), false );
+		$format = $assoc_args['format'] ?? 'table';
+
+		if ( 'ids' === $format ) {
+			\WP_CLI::line( implode( ' ', wp_list_pluck( $rows, 'item_id' ) ) );
+			return;
+		}
+
+		$out = array();
+		foreach ( $rows as $row ) {
+			$out[] = array(
+				'id'       => $row['item_id'],
+				'name'     => $row['name'],
+				'taxonomy' => $row['taxonomy'],
+				'old'      => $row['path'],
+				'week'     => $row['week'],
+				'total'    => $row['total'],
+				'last'     => $row['last'] ? gmdate( 'Y-m-d H:i:s', (int) $row['last'] ) : '',
+			);
+		}
+
+		\WP_CLI\Utils\format_items( $format, $out, array( 'id', 'name', 'taxonomy', 'old', 'week', 'total', 'last' ) );
+	}
+
+	/**
+	 * Redirects the old address of a deleted term, after the delete.
+	 *
+	 * Undo it with `wp axle-category-tag-trash redirects remove <old path>`.
+	 *
+	 * ## OPTIONS
+	 *
+	 * <id>
+	 * : Trash item ID from `wp axle-category-tag-trash list`.
+	 *
+	 * [--term=<term-id>]
+	 * : Term in the same taxonomy to send visitors to.
+	 *
+	 * [--url=<url>]
+	 * : Address on this site to send visitors to, such as /blog/.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp axle-category-tag-trash redirect-old 31 --term=12
+	 *     wp axle-category-tag-trash redirect-old 31 --url=/blog/
+	 *
+	 * @subcommand redirect-old
+	 *
+	 * @param array $args       Positional arguments.
+	 * @param array $assoc_args Named arguments.
+	 */
+	public function redirect_old( array $args, array $assoc_args ): void {
+		$target = isset( $assoc_args['url'] ) ? array( 'url' => (string) $assoc_args['url'] ) : array( 'term' => (int) ( $assoc_args['term'] ?? 0 ) );
+		$result = $this->old_addresses->redirect( (int) ( $args[0] ?? 0 ), $target, false );
+
+		if ( is_wp_error( $result ) ) {
+			\WP_CLI::error( $result->get_error_message() );
+		}
+
+		\WP_CLI::success( 'Redirecting /' . $result['path'] . '/ to ' . $result['new_url'] . '.' );
+	}
+
+	/**
+	 * Lists or removes the redirects from old term addresses.
+	 *
+	 * A redirect is added when a term's slug or parent changes, when a term is merged
+	 * away, and when a term with a redirect target is deleted. To set a target before
+	 * a delete, run `wp term meta update <term> axle_category_tag_trash_redirect_to <target-term-id>`.
+	 *
+	 * ## OPTIONS
+	 *
+	 * <action>
+	 * : `list` shows the redirects, newest first. `remove` removes the ones named after it, by old path such as `topics/seo`.
+	 *
+	 * [<path>...]
+	 * : Old paths to remove.
+	 *
+	 * [--taxonomy=<taxonomy>]
+	 * : Only this taxonomy, for `list`.
+	 *
+	 * [--format=<format>]
+	 * : table, csv, json, count or ids (the old paths).
+	 * ---
+	 * default: table
+	 * ---
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp axle-category-tag-trash redirects list --taxonomy=category
+	 *     wp axle-category-tag-trash redirects remove topics/seo
+	 *
+	 * @param array $args       Positional arguments.
+	 * @param array $assoc_args Named arguments.
+	 */
+	public function redirects( array $args, array $assoc_args ): void {
+		$action = (string) array_shift( $args );
+
+		if ( 'remove' === $action ) {
+			$keys = array();
+			foreach ( $args as $path ) {
+				$key = Redirects::resolve_key( (string) $path );
+				if ( '' === $key ) {
+					\WP_CLI::warning( 'No redirect from "' . $path . '".' );
+					continue;
+				}
+				$keys[] = $key;
+			}
+
+			$removed = $this->redirects->remove( $keys );
+			foreach ( array_keys( $removed ) as $key ) {
+				\WP_CLI::success( 'Removed the redirect from ' . $key . '.' );
+			}
+			return;
+		}
+
+		if ( 'list' !== $action ) {
+			\WP_CLI::error( 'Use "list" or "remove".' );
+		}
+
+		$items = array();
+		$page  = 1;
+		do {
+			$found   = Redirects::find(
+				array(
+					'taxonomy'     => $assoc_args['taxonomy'] ?? '',
+					'per_page'     => 500,
+					'page'         => $page++,
+					'check_access' => false,
+				)
+			);
+			$items   = array_merge( $items, $found['items'] );
+			$fetched = count( $found['items'] );
+		} while ( 500 === $fetched );
+		$format = $assoc_args['format'] ?? 'table';
+
+		if ( 'ids' === $format ) {
+			\WP_CLI::line( implode( ' ', wp_list_pluck( $items, 'path' ) ) );
+			return;
+		}
+
+		$rows = array();
+		foreach ( $items as $row ) {
+			$rows[] = array(
+				'old'      => $row['path'],
+				'new'      => $row['new_url'],
+				'taxonomy' => $row['taxonomy'],
+				'kind'     => $row['kind'],
+				'hits'     => $row['hits'],
+				'created'  => gmdate( 'Y-m-d H:i:s', (int) $row['created'] ),
+			);
+		}
+
+		\WP_CLI\Utils\format_items( $format, $rows, array( 'old', 'new', 'taxonomy', 'kind', 'hits', 'created' ) );
 	}
 }
