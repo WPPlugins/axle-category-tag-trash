@@ -4,7 +4,7 @@ Tags: trash, categories, tags, undo, restore
 Requires at least: 6.6
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.0
+Stable tag: 3.1.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,7 +55,7 @@ Free and open source under the GPL. No pro version, no upsells, no ads in wp-adm
 * `wp axle-category-tag-trash restore <id>...`
 * `wp axle-category-tag-trash delete <id>...` or `wp axle-category-tag-trash delete --all`
 * `wp axle-category-tag-trash old-addresses --min=10` lists deleted terms whose old address gets visits
-* `wp axle-category-tag-trash redirect-old <id> --term=<term-id>` (or `--url=/blog/`)
+* `wp axle-category-tag-trash redirect-old <id> --term=<term-id>` (or `--address=/blog/`)
 * `wp axle-category-tag-trash redirects list` and `wp axle-category-tag-trash redirects remove <old-path>...`
 
 **Try it before you install.** [try.axlewp.com/axle-category-tag-trash](https://try.axlewp.com/axle-category-tag-trash) opens a private WordPress in your browser with this plugin and some demo content.
@@ -117,6 +117,9 @@ Yes. The posts are saved in small chunks, so the trash stays light. A restore br
 5. The Redirects tab.
 
 == Changelog ==
+
+= 3.1.1 =
+* Fix: rename the redirect-old --url flag
 
 = 3.1.0 =
 * Fix: meet WordPress.org guidelines and keep abilities read-only
